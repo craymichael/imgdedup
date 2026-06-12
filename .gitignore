@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.coverage
+.pytest_cache/
+
+# Virtual env (recreate per README)
+.venv/
+
+# Index databases and SQLite sidecars
+*.db
+*.db-wal
+*.db-shm
+
+# Generated dedup mappings
+groups.json
+groups.csv

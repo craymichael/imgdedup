@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "imgdedup"
+version = "0.1.0"
+description = "Find duplicate and near-duplicate images across folders using exact hashes, perceptual hashes, and neural embeddings"
+requires-python = ">=3.11"
+dependencies = [
+    "pillow",
+    "numpy",
+    "tqdm",
+    "torch",
+    "transformers",
+]
+
+[project.optional-dependencies]
+heic = ["pillow-heif"]
+test = ["pytest", "pytest-cov"]
+
+[project.scripts]
+imgdedup = "imgdedup.cli:main"
+
+[tool.setuptools]
+packages = ["imgdedup"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["imgdedup"]
+omit = ["imgdedup/__main__.py"]
+
+[tool.coverage.report]
+exclude_also = ["if __name__ == .__main__.:"]

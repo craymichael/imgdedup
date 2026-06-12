@@ -1,0 +1,211 @@
+import json
+import os
+
+import pytest
+
+from imgdedup.apply import run_apply, run_undo
+
+
+def write_groups(tmp_path, groups, name="groups.json"):
+    p = tmp_path / name
+    p.write_text(json.dumps({"params": {}, "stats": {}, "groups": groups}))
+    return str(p)
+
+
+def make_pair(tmp_path, kind="exact", subdir="g1"):
+    """Create keeper + dup files on disk and return a group dict."""
+    d = tmp_path / subdir
+    d.mkdir(parents=True, exist_ok=True)
+    keeper = d / "keeper.jpg"
+    dup = d / "dup.jpg"
+    keeper.write_bytes(b"K" * 100)
+    dup.write_bytes(b"K" * 100 if kind == "exact" else b"D" * 80)
+    return {
+        "id": 1,
+        "kinds": [kind],
+        "savings_bytes": dup.stat().st_size,
+        "files": [
+            {"path": str(keeper), "bytes": keeper.stat().st_size,
+             "width": 10, "height": 10, "role": "keeper"},
+            {"path": str(dup), "bytes": dup.stat().st_size,
+             "width": 10, "height": 10, "role": "dup", "kind": kind,
+             "phash_dist": 0, "cosine": 1.0},
+        ],
+    }
+
+
+def test_dry_run_changes_nothing(tmp_path, capsys):
+    g = make_pair(tmp_path)
+    gp = write_groups(tmp_path, [g])
+    run_apply(gp, "delete")
+    assert os.path.exists(g["files"][1]["path"])
+    out = capsys.readouterr().out
+    assert "Dry run" in out and "--yes" in out
+
+
+def test_dry_run_truncates_long_plans(tmp_path, capsys):
+    groups = [make_pair(tmp_path, subdir=f"g{i}") for i in range(12)]
+    gp = write_groups(tmp_path, groups)
+    run_apply(gp, "delete")
+    out = capsys.readouterr().out
+    assert "... and 2 more" in out
+
+
+def test_hardlink(tmp_path, capsys):
+    g = make_pair(tmp_path)
+    keeper, dup = g["files"][0]["path"], g["files"][1]["path"]
+    gp = write_groups(tmp_path, [g])
+    run_apply(gp, "hardlink", yes=True)
+    assert os.stat(keeper).st_ino == os.stat(dup).st_ino
+    # Idempotent: second run skips already-linked files.
+    run_apply(gp, "hardlink", yes=True)
+    assert "Skipped (linked): 1" in capsys.readouterr().out
+
+
+def test_hardlink_refuses_non_exact(tmp_path, capsys):
+    g = make_pair(tmp_path, kind="near")
+    gp = write_groups(tmp_path, [g])
+    run_apply(gp, "hardlink", kinds={"near"}, yes=True)
+    assert "Skipped (not_exact): 1" in capsys.readouterr().out
+    assert os.stat(g["files"][1]["path"]).st_size == 80  # untouched
+
+
+def test_hardlink_cross_device_skipped(tmp_path, capsys, monkeypatch):
+    g = make_pair(tmp_path)
+    keeper = g["files"][0]["path"]
+    gp = write_groups(tmp_path, [g])
+    real_stat = os.stat
+
+    def fake_stat(p, *a, **kw):
+        st = real_stat(p, *a, **kw)
+        if str(p) == keeper:
+            class S:
+                st_size, st_ino, st_dev = st.st_size, st.st_ino, st.st_dev + 1
+            return S
+        return st
+
+    monkeypatch.setattr(os, "stat", fake_stat)
+    run_apply(gp, "hardlink", yes=True)
+    assert "Skipped (changed): 1" in capsys.readouterr().out
+
+
+def test_kind_filter_and_missing_and_size_change(tmp_path, capsys):
+    g_near = make_pair(tmp_path, kind="near", subdir="a")
+    g_gone = make_pair(tmp_path, subdir="b")
+    os.remove(g_gone["files"][1]["path"])
+    g_changed = make_pair(tmp_path, subdir="c")
+    with open(g_changed["files"][1]["path"], "ab") as f:
+        f.write(b"more")
+    gp = write_groups(tmp_path, [g_near, g_gone, g_changed])
+    run_apply(gp, "delete", yes=True)  # kinds defaults to exact only
+    out = capsys.readouterr().out
+    assert "Skipped (kind): 1" in out
+    assert "Skipped (missing): 1" in out
+    assert "Skipped (changed): 1" in out
+    assert "Planned: 0" in out
+
+
+def test_move_requires_dest(tmp_path):
+    gp = write_groups(tmp_path, [make_pair(tmp_path)])
+    with pytest.raises(SystemExit):
+        run_apply(gp, "move")
+
+
+def test_move_undo_cycle(tmp_path, capsys):
+    g = make_pair(tmp_path)
+    dup = g["files"][1]["path"]
+    quarantine = tmp_path / "quarantine"
+    gp = write_groups(tmp_path, [g])
+
+    run_apply(gp, "move", dest=str(quarantine), yes=True)
+    assert not os.path.exists(dup)
+    moved = str(quarantine) + dup  # dest mirrors the absolute path
+    assert os.path.exists(moved)
+    manifests = list(quarantine.glob("imgdedup-manifest-*.json"))
+    assert len(manifests) == 1
+
+    run_undo(str(manifests[0]))  # dry run first
+    assert not os.path.exists(dup)
+    assert "Dry run" in capsys.readouterr().out
+
+    run_undo(str(manifests[0]), yes=True)
+    assert os.path.exists(dup) and not os.path.exists(moved)
+
+
+def test_move_collision_gets_suffix(tmp_path):
+    g = make_pair(tmp_path)
+    dup = g["files"][1]["path"]
+    quarantine = tmp_path / "q"
+    collided = str(quarantine) + dup
+    os.makedirs(os.path.dirname(collided))
+    open(collided, "w").close()
+    gp = write_groups(tmp_path, [g])
+    run_apply(gp, "move", dest=str(quarantine), yes=True)
+    assert os.path.exists(collided + ".dup")
+
+
+def test_undo_skips_existing_src(tmp_path, capsys):
+    g = make_pair(tmp_path)
+    dup = g["files"][1]["path"]
+    quarantine = tmp_path / "q"
+    gp = write_groups(tmp_path, [g])
+    run_apply(gp, "move", dest=str(quarantine), yes=True)
+    open(dup, "w").close()  # something reappeared at the original path
+    manifest = next(quarantine.glob("imgdedup-manifest-*.json"))
+    run_undo(str(manifest), yes=True)
+    assert "SKIP" in capsys.readouterr().out
+
+
+def test_delete(tmp_path):
+    g = make_pair(tmp_path)
+    gp = write_groups(tmp_path, [g])
+    run_apply(gp, "delete", yes=True)
+    assert not os.path.exists(g["files"][1]["path"])
+    assert os.path.exists(g["files"][0]["path"])
+
+
+def test_hardlink_missing_keeper_skipped(tmp_path, capsys):
+    g = make_pair(tmp_path)
+    os.remove(g["files"][0]["path"])
+    gp = write_groups(tmp_path, [g])
+    run_apply(gp, "hardlink", yes=True)
+    assert "Skipped (missing): 1" in capsys.readouterr().out
+
+
+def test_undo_dry_run_truncates_long_manifests(tmp_path, capsys):
+    groups = [make_pair(tmp_path, subdir=f"m{i}") for i in range(12)]
+    gp = write_groups(tmp_path, groups)
+    quarantine = tmp_path / "q"
+    run_apply(gp, "move", dest=str(quarantine), yes=True)
+    manifest = next(quarantine.glob("imgdedup-manifest-*.json"))
+    capsys.readouterr()
+    run_undo(str(manifest))
+    assert "... and 2 more" in capsys.readouterr().out
+
+
+def test_undo_failure_reported(tmp_path, capsys, monkeypatch):
+    g = make_pair(tmp_path)
+    gp = write_groups(tmp_path, [g])
+    quarantine = tmp_path / "q"
+    run_apply(gp, "move", dest=str(quarantine), yes=True)
+    manifest = next(quarantine.glob("imgdedup-manifest-*.json"))
+    monkeypatch.setattr(
+        "imgdedup.apply.shutil.move",
+        lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")),
+    )
+    capsys.readouterr()
+    run_undo(str(manifest), yes=True)
+    out = capsys.readouterr().out
+    assert "FAILED" in out and "1 skipped/failed" in out
+
+
+def test_action_failure_reported(tmp_path, capsys):
+    g = make_pair(tmp_path)
+    gp = write_groups(tmp_path, [g])
+    os.chmod(tmp_path / "g1", 0o555)
+    try:
+        run_apply(gp, "delete", yes=True)
+        out = capsys.readouterr().out
+        assert "FAILED" in out and "1 failed" in out
+    finally:
+        os.chmod(tmp_path / "g1", 0o755)
