@@ -64,9 +64,14 @@ and cosine similarity — review it before acting.
 
 For **move/delete**, `--kinds` selects which dups to act on (default `exact`; opt
 into `near`, `semantic`, `chained`, or `all`) — always relative to the group's
-keeper. **hardlink** ignores `--kinds` and instead collapses every byte-identical
-file onto a kept twin (so identical copies are reclaimed even when they don't
-match the keeper's bytes); it never links across filesystems.
+keeper. As a safety net, move/delete never removes the last on-disk copy of a
+set of byte-identical files: if a group contains identical copies, one is kept
+as the anchor (reported as `Skipped (kept_copy)`), so no distinct content is
+ever destroyed. **hardlink** ignores `--kinds` and instead collapses every
+byte-identical file onto a kept twin (so identical copies are reclaimed even
+when they don't match the keeper's bytes); it never links across filesystems,
+and it re-hashes each file at apply time, refusing to touch anything whose
+content changed since indexing — so it cannot lose data even from a stale index.
 
 ## Tuning
 

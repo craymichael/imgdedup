@@ -206,6 +206,71 @@ def test_hardlink_collapses_non_keeper_twins(tmp_path, capsys):
     assert "Skipped (not_exact): 1" in capsys.readouterr().out  # b is the anchor
 
 
+def test_hardlink_legacy_groups_without_identical_to(tmp_path):
+    # groups.json from before identical_to existed: an exact dup must still
+    # hardlink (falling back to the keeper) rather than silently no-op.
+    d = tmp_path / "g"
+    d.mkdir()
+    keeper = d / "k.jpg"
+    dup = d / "d.jpg"
+    keeper.write_bytes(b"Z" * 50)
+    dup.write_bytes(b"Z" * 50)
+    group = {"id": 1, "kinds": ["exact"], "savings_bytes": 50, "files": [
+        {"path": str(keeper), "bytes": 50, "width": 1, "height": 1, "role": "keeper"},
+        {"path": str(dup), "bytes": 50, "width": 1, "height": 1,
+         "role": "dup", "kind": "exact"},  # note: no identical_to key
+    ]}
+    gp = write_groups(tmp_path, [group])
+    run_apply(gp, "hardlink", yes=True)
+    assert os.stat(keeper).st_ino == os.stat(dup).st_ino
+
+
+def test_hardlink_verifies_content_at_apply(tmp_path, capsys):
+    # The index claims dup == keeper, but dup changed in place (same byte length)
+    # before apply. hardlink must re-hash and refuse, never corrupting the dup.
+    d = tmp_path / "g"
+    d.mkdir()
+    keeper = d / "k.jpg"
+    dup = d / "d.jpg"
+    keeper.write_bytes(b"K" * 64)
+    dup.write_bytes(b"X" * 64)  # same size, different content than recorded
+    group = {"id": 1, "kinds": ["exact"], "savings_bytes": 64, "files": [
+        {"path": str(keeper), "bytes": 64, "width": 1, "height": 1, "role": "keeper"},
+        {"path": str(dup), "bytes": 64, "width": 1, "height": 1, "role": "dup",
+         "kind": "exact", "identical_to": str(keeper)},
+    ]}
+    gp = write_groups(tmp_path, [group])
+    run_apply(gp, "hardlink", yes=True)
+    assert dup.read_bytes() == b"X" * 64  # untouched
+    assert os.stat(keeper).st_ino != os.stat(dup).st_ino
+    out = capsys.readouterr().out
+    assert "content changed" in out and "0 succeeded" in out
+
+
+def test_delete_keeps_one_copy_of_identical_cluster(tmp_path, capsys):
+    # delete --kinds near must not remove BOTH members of a byte-identical
+    # non-keeper pair; the anchor (the last copy of that content) is protected.
+    d = tmp_path / "g"
+    d.mkdir()
+    keeper, b, c = d / "k.jpg", d / "b.jpg", d / "c.jpg"
+    keeper.write_bytes(b"A" * 100)
+    b.write_bytes(b"Y" * 80)
+    c.write_bytes(b"Y" * 80)  # byte-identical to b
+    group = {"id": 1, "kinds": ["near"], "savings_bytes": 160, "files": [
+        {"path": str(keeper), "bytes": 100, "width": 10, "height": 10, "role": "keeper"},
+        {"path": str(b), "bytes": 80, "width": 5, "height": 5, "role": "dup",
+         "kind": "near", "phash_dist": 2, "cosine": None, "identical_to": None},
+        {"path": str(c), "bytes": 80, "width": 5, "height": 5, "role": "dup",
+         "kind": "near", "phash_dist": 2, "cosine": None, "identical_to": str(b)},
+    ]}
+    gp = write_groups(tmp_path, [group])
+    run_apply(gp, "delete", kinds={"near"}, yes=True)
+    assert b.exists()  # anchor kept — content Y survives
+    assert not c.exists()  # redundant copy removed
+    assert keeper.exists()
+    assert "Skipped (kept_copy): 1" in capsys.readouterr().out
+
+
 def test_undo_dry_run_truncates_long_manifests(tmp_path, capsys):
     groups = [make_pair(tmp_path, subdir=f"m{i}") for i in range(12)]
     gp = write_groups(tmp_path, groups)
