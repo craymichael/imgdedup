@@ -8,8 +8,6 @@ Three tiers of evidence, merged with union-find:
 
 from __future__ import annotations
 
-import os
-
 import numpy as np
 
 from .hashing import hamming_pairs
@@ -42,7 +40,11 @@ def _semantic_pairs(mat: np.ndarray, sim_min: float, device: str | None = None):
         t = t.half()
     m = t.shape[0]
     cols = torch.arange(m, device=dev)
-    chunk = 4096
+    # Bound the (chunk x m) score block to a fixed byte budget so peak memory
+    # stays flat as the corpus grows (fp16 on CUDA, fp32 on CPU) instead of
+    # scaling with m and eventually OOMing.
+    elem = 2 if dev.startswith("cuda") else 4
+    chunk = max(64, min(4096, 256_000_000 // (elem * max(m, 1))))
     for i0 in range(0, m, chunk):
         block = t[i0 : i0 + chunk]
         sims = block @ t.T
@@ -120,7 +122,13 @@ def build_groups(
         va, vb = vecs.get(ids[i]), vecs.get(ids[j])
         if va is None or vb is None:
             return None
-        return round(float(np.dot(va.astype(np.float32), vb.astype(np.float32))), 4)
+        a, b = va.astype(np.float32), vb.astype(np.float32)
+        na, nb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
+        if na == 0.0 or nb == 0.0:
+            return None
+        # Normalize so the reported value matches the cosine used for linking
+        # in _semantic_pairs; a raw fp16 dot can disagree at the threshold.
+        return round(float(a @ b) / (na * nb), 4)
 
     def hamming(i: int, j: int) -> int | None:
         pa, pb = rows[i][7], rows[j][7]
@@ -143,11 +151,20 @@ def build_groups(
             )
         )
         keeper = members[0]
+        # Anchor each sha to the first file carrying it (keeper-priority order).
+        # Later files with that sha are byte-identical to the anchor and can be
+        # safely hardlinked onto it, even when they differ from the keeper.
+        sha_anchor: dict[str, str] = {}
+        for i in members:
+            sha = rows[i][6]
+            if sha is not None and sha not in sha_anchor:
+                sha_anchor[sha] = rows[i][1]
         files = []
         kinds = set()
         for i in members:
+            path_i = rows[i][1]
             entry = {
-                "path": rows[i][1],
+                "path": path_i,
                 "bytes": rows[i][2],
                 "width": rows[i][4],
                 "height": rows[i][5],
@@ -170,6 +187,10 @@ def build_groups(
                 entry["kind"] = kind
                 entry["phash_dist"] = pd
                 entry["cosine"] = cs
+                # A kept, byte-identical twin (the sha anchor) this file can be
+                # hardlinked onto; None when it's the anchor or has no twin.
+                anchor = sha_anchor.get(rows[i][6]) if rows[i][6] is not None else None
+                entry["identical_to"] = anchor if anchor and anchor != path_i else None
                 kinds.add(kind)
             files.append(entry)
         groups.append(

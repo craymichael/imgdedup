@@ -42,7 +42,25 @@ def test_exact_tier(con):
     g = groups[0]
     assert g["files"][0]["path"] == "/x/a.jpg"  # keeper has more pixels
     assert g["files"][1]["kind"] == "exact"
+    assert g["files"][1]["identical_to"] == "/x/a.jpg"  # twin of the keeper
     assert g["savings_bytes"] == 100
+
+
+def test_identical_to_anchors_non_keeper_twins(con):
+    # Keeper A plus two byte-identical web copies (same sha) that match the
+    # keeper only perceptually. The kind stays keeper-relative ("near"), but
+    # identical_to must point the second copy at the first so hardlink can
+    # safely collapse the pair without touching the keeper.
+    add_file(con, "/a.jpg", sha="sA", phash=0, w=100, h=100, size=900)
+    add_file(con, "/b.jpg", sha="sB", phash=1, w=10, h=10, size=200)
+    add_file(con, "/c.jpg", sha="sB", phash=1, w=10, h=10, size=100)
+    groups, _ = build_groups(con, phash_max=8, use_embeddings=False)
+    assert len(groups) == 1
+    by_path = {f["path"]: f for f in groups[0]["files"]}
+    assert by_path["/a.jpg"]["role"] == "keeper"
+    assert by_path["/b.jpg"]["kind"] == "near"
+    assert by_path["/b.jpg"]["identical_to"] is None  # first sB holder = anchor
+    assert by_path["/c.jpg"]["identical_to"] == "/b.jpg"  # collapses onto b
 
 
 def test_near_tier_and_distance(con):
@@ -64,6 +82,21 @@ def test_semantic_tier(con):
     dup = groups[0]["files"][1]
     assert dup["kind"] == "semantic" and dup["cosine"] > 0.99
     assert dup["phash_dist"] is None
+
+
+def test_cosine_zero_vector_is_safe(con):
+    # A degenerate all-zero embedding must not crash cosine reporting (division
+    # by zero); the reported cosine should be None and grouping still proceed.
+    add_file(con, "/a.jpg", sha="s1", phash=0, w=20, h=20, vec=[1.0, 0.0])
+    fid_b = add_file(con, "/b.jpg", sha="s2", phash=0, w=10, h=10, vec=[1.0, 0.0])
+    con.execute(
+        "INSERT OR REPLACE INTO embeddings(file_id,model,dim,vec) VALUES(?,?,?,?)",
+        (fid_b, "fake", 2, np.zeros(2, dtype=np.float16).tobytes()),
+    )
+    groups, _ = build_groups(con, phash_max=8, sim_min=0.95, device="cpu")
+    assert len(groups) == 1  # linked by phash
+    dup = [f for f in groups[0]["files"] if f["role"] == "dup"][0]
+    assert dup["path"] == "/b.jpg" and dup["cosine"] is None
 
 
 def test_no_embeddings_flag_ignores_vectors(con):

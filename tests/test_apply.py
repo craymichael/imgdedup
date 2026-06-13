@@ -29,7 +29,9 @@ def make_pair(tmp_path, kind="exact", subdir="g1"):
              "width": 10, "height": 10, "role": "keeper"},
             {"path": str(dup), "bytes": dup.stat().st_size,
              "width": 10, "height": 10, "role": "dup", "kind": kind,
-             "phash_dist": 0, "cosine": 1.0},
+             "phash_dist": 0, "cosine": 1.0,
+             # exact dups are byte-identical to the keeper; near ones are not.
+             "identical_to": str(keeper) if kind == "exact" else None},
         ],
     }
 
@@ -172,6 +174,38 @@ def test_hardlink_missing_keeper_skipped(tmp_path, capsys):
     assert "Skipped (missing): 1" in capsys.readouterr().out
 
 
+def test_hardlink_collapses_non_keeper_twins(tmp_path, capsys):
+    # A group held together by perceptual links whose two non-keeper members are
+    # byte-identical to each other but NOT to the keeper. hardlink must collapse
+    # the twin onto its identical sibling, never onto the keeper.
+    d = tmp_path / "grp"
+    d.mkdir()
+    keeper = d / "keeper.jpg"
+    keeper.write_bytes(b"A" * 100)
+    b = d / "b.jpg"
+    b.write_bytes(b"B" * 80)
+    c = d / "c.jpg"
+    c.write_bytes(b"B" * 80)  # byte-identical to b, different from keeper
+    group = {
+        "id": 1, "kinds": ["near"], "savings_bytes": 160,
+        "files": [
+            {"path": str(keeper), "bytes": 100, "width": 10, "height": 10,
+             "role": "keeper"},
+            {"path": str(b), "bytes": 80, "width": 5, "height": 5, "role": "dup",
+             "kind": "near", "phash_dist": 2, "cosine": None, "identical_to": None},
+            {"path": str(c), "bytes": 80, "width": 5, "height": 5, "role": "dup",
+             "kind": "near", "phash_dist": 2, "cosine": None,
+             "identical_to": str(b)},
+        ],
+    }
+    gp = write_groups(tmp_path, [group])
+    run_apply(gp, "hardlink", yes=True)  # kinds defaults to exact; ignored here
+    assert os.stat(c).st_ino == os.stat(b).st_ino  # collapsed onto its twin
+    assert os.stat(keeper).st_ino != os.stat(b).st_ino  # keeper untouched
+    assert c.read_bytes() == b"B" * 80  # content preserved, not keeper's bytes
+    assert "Skipped (not_exact): 1" in capsys.readouterr().out  # b is the anchor
+
+
 def test_undo_dry_run_truncates_long_manifests(tmp_path, capsys):
     groups = [make_pair(tmp_path, subdir=f"m{i}") for i in range(12)]
     gp = write_groups(tmp_path, groups)
@@ -196,7 +230,7 @@ def test_undo_failure_reported(tmp_path, capsys, monkeypatch):
     capsys.readouterr()
     run_undo(str(manifest), yes=True)
     out = capsys.readouterr().out
-    assert "FAILED" in out and "1 skipped/failed" in out
+    assert "FAILED" in out and "1 failed" in out
 
 
 def test_action_failure_reported(tmp_path, capsys):

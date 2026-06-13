@@ -33,18 +33,24 @@ def run_apply(
     if action == "move" and not dest:
         raise SystemExit("--dest DIR is required for --action move")
 
-    plan = []  # (keeper_path, dup_entry)
+    plan = []  # (link_target, dup_entry) — link_target is only used by hardlink
     skipped = {"kind": 0, "missing": 0, "changed": 0, "not_exact": 0, "linked": 0}
     for g in groups:
-        keeper = g["files"][0]
+        keeper_path = g["files"][0]["path"]
         for dup in g["files"][1:]:
-            if dup["kind"] not in kinds:
-                skipped["kind"] += 1
-                continue
-            if action == "hardlink" and dup["kind"] != "exact":
-                # Hardlinking is only safe for byte-identical files.
-                skipped["not_exact"] += 1
-                continue
+            if action == "hardlink":
+                # Hardlink is purely byte-identity based: collapse each file onto
+                # a kept, identical twin regardless of --kinds. Linking to the
+                # keeper would corrupt twins that don't match the keeper's bytes.
+                target = dup.get("identical_to")
+                if not target:
+                    skipped["not_exact"] += 1
+                    continue
+            else:
+                if dup["kind"] not in kinds:
+                    skipped["kind"] += 1
+                    continue
+                target = keeper_path
             try:
                 st = os.stat(dup["path"])
             except OSError:
@@ -55,17 +61,17 @@ def run_apply(
                 continue
             if action == "hardlink":
                 try:
-                    kst = os.stat(keeper["path"])
+                    tst = os.stat(target)
                 except OSError:
                     skipped["missing"] += 1
                     continue
-                if kst.st_ino == st.st_ino and kst.st_dev == st.st_dev:
+                if tst.st_ino == st.st_ino and tst.st_dev == st.st_dev:
                     skipped["linked"] += 1
                     continue
-                if kst.st_dev != st.st_dev:
+                if tst.st_dev != st.st_dev:
                     skipped["changed"] += 1  # cross-filesystem: cannot hardlink
                     continue
-            plan.append((keeper["path"], dup))
+            plan.append((target, dup))
 
     total = sum(d["bytes"] for _, d in plan)
     print(f"Action: {action}  (kinds: {', '.join(sorted(kinds))})")
@@ -77,8 +83,8 @@ def run_apply(
         return
     if not yes:
         print("\nDry run — first few actions that WOULD be taken:")
-        for keeper, dup in plan[:10]:
-            tgt = {"hardlink": f"-> link to {keeper}",
+        for target, dup in plan[:10]:
+            tgt = {"hardlink": f"-> link to {target}",
                    "move": f"-> {dest}", "delete": "(delete)"}[action]
             print(f"  {dup['path']} {tgt}")
         if len(plan) > 10:
@@ -88,12 +94,12 @@ def run_apply(
 
     manifest = []
     done = failed = 0
-    for keeper, dup in plan:
+    for target, dup in plan:
         path = dup["path"]
         try:
             if action == "hardlink":
                 tmp = path + ".imgdedup-tmp"
-                os.link(keeper, tmp)
+                os.link(target, tmp)
                 os.replace(tmp, path)
             elif action == "move":
                 dst = os.path.join(dest, path.lstrip(os.sep))
@@ -110,7 +116,7 @@ def run_apply(
             failed += 1
 
     if action == "move" and manifest:
-        ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         mpath = os.path.join(dest, f"imgdedup-manifest-{ts}.json")
         with open(mpath, "w") as f:
             json.dump(manifest, f, indent=2)
@@ -130,12 +136,12 @@ def run_undo(manifest_path: str, yes: bool = False) -> None:
             print(f"  ... and {len(entries) - 10} more")
         print("\nDry run — re-run with --yes to restore.")
         return
-    done = failed = 0
+    done = failed = skipped = 0
     for e in entries:
         try:
             if os.path.exists(e["src"]):
                 print(f"  SKIP {e['src']} already exists")
-                failed += 1
+                skipped += 1
                 continue
             os.makedirs(os.path.dirname(e["src"]), exist_ok=True)
             shutil.move(e["dst"], e["src"])
@@ -143,4 +149,4 @@ def run_undo(manifest_path: str, yes: bool = False) -> None:
         except OSError as ex:
             print(f"  FAILED {e['dst']}: {ex}")
             failed += 1
-    print(f"Restored {done:,} files ({failed:,} skipped/failed).")
+    print(f"Restored {done:,} files ({skipped:,} skipped, {failed:,} failed).")

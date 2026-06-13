@@ -46,7 +46,9 @@ def main(argv=None) -> None:
     pa.add_argument("--action", required=True, choices=("hardlink", "move", "delete"))
     pa.add_argument("--dest", default=None, help="quarantine dir (for --action move)")
     pa.add_argument("--kinds", default="exact",
-                    help="comma list of exact,near,semantic,chained or 'all' (default: exact)")
+                    help="for move/delete: which dup kinds to act on — comma list of "
+                    "exact,near,semantic,chained or 'all' (default: exact). hardlink "
+                    "ignores this and collapses byte-identical files only.")
     pa.add_argument("--yes", action="store_true", help="actually do it")
 
     pu = sub.add_parser("undo", help="restore files moved by `apply --action move`")

@@ -76,7 +76,7 @@ def test_apply_and_undo_dispatch(tmp_path, capsys):
             {"path": str(keeper), "bytes": 10, "width": 1, "height": 1,
              "role": "keeper"},
             {"path": str(dup), "bytes": 10, "width": 1, "height": 1,
-             "role": "dup", "kind": "exact"},
+             "role": "dup", "kind": "exact", "identical_to": str(keeper)},
         ],
     }]}))
 

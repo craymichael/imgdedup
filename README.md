@@ -62,8 +62,11 @@ and cosine similarity — review it before acting.
 ./imgdedup-cli apply groups.json --action delete --kinds exact --yes
 ```
 
-`--kinds` defaults to `exact` only; opt into `near`, `semantic`, `chained`, or `all`.
-`hardlink` refuses anything that isn't byte-identical or crosses filesystems.
+For **move/delete**, `--kinds` selects which dups to act on (default `exact`; opt
+into `near`, `semantic`, `chained`, or `all`) — always relative to the group's
+keeper. **hardlink** ignores `--kinds` and instead collapses every byte-identical
+file onto a kept twin (so identical copies are reclaimed even when they don't
+match the keeper's bytes); it never links across filesystems.
 
 ## Tuning
 

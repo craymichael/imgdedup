@@ -145,13 +145,15 @@ def run_index(
 
     print(f"Scanning {len(roots_rp)} root(s) for images ...")
     found: dict[str, tuple[int, int]] = {}
+    on_disk: set[str] = set()
     for p in iter_image_files(roots_rp, excludes, include_hidden):
         try:
             st = os.stat(p)
         except OSError:
             continue
+        on_disk.add(p)
         if st.st_size < min_bytes:
-            continue
+            continue  # exists, but below the index threshold — don't (re)index
         found[p] = (st.st_size, st.st_mtime_ns)
     print(f"Found {len(found):,} image files")
 
@@ -175,13 +177,16 @@ def run_index(
             embedded = set()
         dbmod.set_meta(con, "embed_model", model_name)
 
-    # Presence bookkeeping for files under the scanned roots.
+    # Presence reflects existence on disk, independent of the --min-bytes index
+    # filter, so a small file that was already indexed isn't marked absent just
+    # because this run's threshold excludes it from reindexing.
     for path, (fid, _, _, _) in db_rows.items():
         under = any(path == r or path.startswith(r + os.sep) for r in roots_rp)
         if under:
+            present = 1 if path in on_disk else 0
             con.execute(
                 "UPDATE files SET present=? WHERE id=? AND present<>?",
-                (1 if path in found else 0, fid, 1 if path in found else 0),
+                (present, fid, present),
             )
 
     tasks = []

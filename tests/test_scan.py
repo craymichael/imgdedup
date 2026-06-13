@@ -161,6 +161,23 @@ def test_run_index_min_bytes_and_broken_symlink(con, tree, fake_embedder):
     assert stats["found"] == 0
 
 
+def test_run_index_min_bytes_keeps_existing_present(con, tree, fake_embedder):
+    root, p = tree
+    run_index(con, [str(root)], workers=2)
+    present_before = con.execute(
+        "SELECT COUNT(*) FROM files WHERE present=1"
+    ).fetchone()[0]
+    assert present_before == 8  # 7 decodable + 1 corrupt, all on disk
+    # Re-index with a threshold above every file: nothing re-indexed, but the
+    # files still exist, so none may be marked absent.
+    stats = run_index(con, [str(root)], workers=2, min_bytes=10**9)
+    assert stats["found"] == 0
+    present_after = con.execute(
+        "SELECT COUNT(*) FROM files WHERE present=1"
+    ).fetchone()[0]
+    assert present_after == 8
+
+
 def test_run_index_model_change_discards_embeddings(con, tree, fake_embedder, capsys):
     root, p = tree
     run_index(con, [str(root)], model_name="model-a", workers=2)
